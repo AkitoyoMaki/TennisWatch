@@ -1,0 +1,39 @@
+name: tennis-watch
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # GitHub 实际经常会延迟几分钟到十几分钟
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "忽略电脑心跳，强制检查一次（测试用）"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tennis-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check courts
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HEARTBEAT_TOPIC: ${{ secrets.HEARTBEAT_TOPIC }}
+        run: python3 check.py ${{ inputs.force && '--force' || '' }}
+      - name: Save state
+        run: |
+          if ! git diff --quiet seen.json; then
+            git config user.name "tennis-bot"
+            git config user.email "tennis-bot@users.noreply.github.com"
+            git add seen.json
+            git commit -m "update seen slots" -q
+            git push -q || true
+          fi
