@@ -11,6 +11,7 @@ import http.cookiejar
 import json
 import os
 import random
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -42,26 +43,68 @@ def load_json(name, default):
 
 # ---------- heartbeat from the PC ----------
 def last_heartbeat():
-    """returns (seconds_since_last, seen_keys_from_pc)"""
+    """returns (seconds_since_last, seen_keys_from_pc, settings_from_pc)"""
     if not HEARTBEAT:
-        return None, []
+        return None, [], None
     url = f"https://ntfy.sh/{urllib.parse.quote(HEARTBEAT)}/json?poll=1&since=12h"
     try:
         with urllib.request.urlopen(url, timeout=20) as r:
             lines = r.read().decode("utf-8").splitlines()
     except Exception as e:
         log("心跳读取失败:", e)
-        return None, []
+        return None, [], None
     msgs = [json.loads(l) for l in lines if l.strip()]
     msgs = [m for m in msgs if m.get("event") == "message"]
     if not msgs:
-        return None, []
+        return None, [], None
     m = max(msgs, key=lambda x: x["time"])
     try:
-        seen = json.loads(m.get("message", "{}")).get("seen", [])
+        body = json.loads(m.get("message", "{}"))
     except Exception:
-        seen = []
-    return time.time() - m["time"], seen
+        body = {}
+    return time.time() - m["time"], body.get("seen", []), body.get("cfg")
+
+
+SYNC_KEYS = ("parks", "weekdays", "startFrom", "startTo", "weeksAhead")
+
+
+def sync_config(pc_cfg):
+    """Copy the Chrome extension's court/time selection into config.json. Returns True if changed."""
+    if not isinstance(pc_cfg, dict) or not pc_cfg.get("parks"):
+        return False
+    cfg = load_json("config.json", {})
+    new = dict(cfg)
+    for k in SYNC_KEYS:
+        if k in pc_cfg:
+            new[k] = pc_cfg[k]
+    if all(new.get(k) == cfg.get(k) for k in SYNC_KEYS):
+        return False
+    with open(os.path.join(HERE, "config.json"), "w", encoding="utf-8") as f:
+        json.dump(new, f, ensure_ascii=False, indent=2)
+    log("已同步 Chrome 扩展的设置到 config.json:", {k: new[k] for k in SYNC_KEYS})
+    return True
+
+
+def git_save(msg):
+    """Commit & push state files (works inside GitHub Actions; harmless elsewhere)."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    files = [f for f in ("config.json", "seen.json", "status.json") if os.path.exists(os.path.join(HERE, f))]
+    run = lambda *a: subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True)
+    run("config", "user.name", "tennis-bot")
+    run("config", "user.email", "tennis-bot@users.noreply.github.com")
+    run("add", *files)
+    if run("diff", "--cached", "--quiet").returncode == 0:
+        return
+    run("commit", "-q", "-m", msg)
+    r = run("push", "-q")
+    log("已保存到仓库" if r.returncode == 0 else "保存失败: " + r.stderr.strip()[:200])
+
+
+def write_status(**kw):
+    kw["at"] = dt.datetime.now(JST).strftime("%Y-%m-%d %H:%M")
+    with open(os.path.join(HERE, "status.json"), "w", encoding="utf-8") as f:
+        json.dump(kw, f, ensure_ascii=False, indent=2)
 
 
 # ---------- site ----------
@@ -136,9 +179,12 @@ def notify(title, body):
 
 def main():
     force = "--force" in sys.argv
-    age, pc_seen = last_heartbeat()
+    age, pc_seen, pc_cfg = last_heartbeat()
+    synced = sync_config(pc_cfg)
     if age is not None and age < HANDOFF_MIN * 60 and not force:
         log(f"电脑在线（{int(age // 60)} 分钟前有心跳），云端不检查。")
+        if synced:
+            git_save("sync settings from Chrome")
         return
     log("电脑离线" + ("（从未收到心跳）" if age is None else f"（最后心跳 {int(age // 60)} 分钟前）") + "，云端开始检查。")
 
@@ -184,6 +230,9 @@ def main():
                                       f"{st // 100}:{st % 100:02d}-{et // 100}:{et % 100:02d} {p['name']}")
     except RateLimited:
         log("网站限流（429），本轮中止。")
+        write_status(result="ratelimited", found=len(found), errors=errs + 1,
+                     message="网站暂时限流（429），下一轮再试")
+        git_save("cloud check: rate limited")
         return
 
     new = [found[k] for k in sorted(found) if k not in seen]
@@ -193,8 +242,16 @@ def main():
     if new:
         body = "\n".join(new[:15]) + (f"\n…另有 {len(new) - 15} 个" if len(new) > 15 else "")
         notify(f"🎾 网球场有空场 {len(new)} 个（云端）", body)
+    total = len(sel) * weeks
     with open(os.path.join(HERE, "seen.json"), "w", encoding="utf-8") as f:
         json.dump({"seen": sorted(found)}, f, ensure_ascii=False)
+    if total and errs >= total:
+        write_status(result="blocked", found=0, errors=errs, requests=total,
+                     message="所有查询都失败：网站可能拒绝了 GitHub（海外）服务器")
+    else:
+        write_status(result="ok", found=len(found), new=len(new), errors=errs, requests=total,
+                     message=f"正常：查了 {total} 次，空场 {len(found)} 个")
+    git_save("cloud check")
 
 
 if __name__ == "__main__":
