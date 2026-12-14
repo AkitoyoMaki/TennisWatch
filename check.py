@@ -203,7 +203,8 @@ def main():
     seen = set(state.get("seen", [])) | set(pc_seen)
 
     site = Site()
-    today = dt.datetime.now(JST).date()
+    now = dt.datetime.now(JST)
+    today, now_hm = now.date(), now.hour * 100 + now.minute
     found, errs = {}, 0
     try:
         for p in sel:
@@ -227,6 +228,8 @@ def main():
                         except ValueError:
                             continue
                         if d < today or d.weekday() not in weekdays or not (lo <= c["startTime"] <= hi):
+                            continue
+                        if d == today and c["startTime"] <= now_hm + 15:   # already started / about to start
                             continue
                         key = f'{p["id"]}_{c["useDay"]}_{c["startTime"]}'
                         st, et = c["startTime"], c["endTime"]
