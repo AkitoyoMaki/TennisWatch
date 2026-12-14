@@ -113,6 +113,7 @@ class Site:
         self.op = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.ready = False
+        self.cookie = False
 
     def req(self, path, data=None, referer=None):
         body = urllib.parse.urlencode(data).encode() if data is not None else None
@@ -125,13 +126,15 @@ class Site:
             if e.code in (429, 503):
                 raise RateLimited()
             raise
-        if "429 Too Many Requests" in text:
+        if not text.strip() or "429 Too Many Requests" in text:   # empty body = soft block
             raise RateLimited()
         return text
 
     def init(self, p):
-        self.req("index.jsp")
-        gap()
+        if not self.cookie:        # top page once (session cookie)
+            self.req("index.jsp")
+            self.cookie = True
+            gap()
         today = dt.datetime.now(JST).date().isoformat()
         self.req("rsvWOpeInstSrchVacantAction.do", {
             "daystarthome": today, "daystart": today, "selectPpsClPpscd": p["pps"],
@@ -204,6 +207,7 @@ def main():
     found, errs = {}, 0
     try:
         for p in sel:
+            site.ready = False     # switch the session to this park first (needed for later weeks)
             for w in range(weeks):
                 start = today + dt.timedelta(days=7 * w)
                 try:
