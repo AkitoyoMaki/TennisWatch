@@ -4,6 +4,8 @@ GitHub Actions 版：电脑关着（Chrome 扩展没在跑）的时候接力检�
 - 电脑上的 Chrome 扩展每 15 分钟往 HEARTBEAT 话题发一次「我还活着」。
 - 本脚本先看心跳：最近 HANDOFF_MIN 分钟内有心跳 → 电脑在线，什么也不做。
 - 没有心跳 → 自己查一轮，把新空场推送到手机。已通知过的空场（包括扩展通知过的）不会重复推送。
+- 心跳里带着扩展的公园/日期/时间设置，本脚本每次都会把它同步写进 config.json（不用手动改）。
+- config.json 里有 dates（具体日期）就只查这些日期；没有就按旧的 weekdays × weeksAhead。
 只用 Python 标准库。
 """
 import datetime as dt
@@ -11,7 +13,6 @@ import http.cookiejar
 import json
 import os
 import random
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -43,7 +44,7 @@ def load_json(name, default):
 
 # ---------- heartbeat from the PC ----------
 def last_heartbeat():
-    """returns (seconds_since_last, seen_keys_from_pc, settings_from_pc)"""
+    """returns (seconds_since_last, seen_keys_from_pc, cfg_from_pc)"""
     if not HEARTBEAT:
         return None, [], None
     url = f"https://ntfy.sh/{urllib.parse.quote(HEARTBEAT)}/json?poll=1&since=12h"
@@ -60,51 +61,57 @@ def last_heartbeat():
     m = max(msgs, key=lambda x: x["time"])
     try:
         body = json.loads(m.get("message", "{}"))
+        seen, pc_cfg = body.get("seen", []), body.get("cfg")
     except Exception:
-        body = {}
-    return time.time() - m["time"], body.get("seen", []), body.get("cfg")
+        seen, pc_cfg = [], None
+    return time.time() - m["time"], seen, pc_cfg
 
 
-SYNC_KEYS = ("parks", "weekdays", "startFrom", "startTo", "weeksAhead")
+SYNC_KEYS = ("parks", "dates", "weekdays", "startFrom", "startTo", "weeksAhead")
 
 
 def sync_config(pc_cfg):
-    """Copy the Chrome extension's court/time selection into config.json. Returns True if changed."""
+    """Copy the extension's selection into config.json (the workflow commits it)."""
     if not isinstance(pc_cfg, dict) or not pc_cfg.get("parks"):
-        return False
+        return
     cfg = load_json("config.json", {})
     new = dict(cfg)
     for k in SYNC_KEYS:
         if k in pc_cfg:
             new[k] = pc_cfg[k]
-    if all(new.get(k) == cfg.get(k) for k in SYNC_KEYS):
-        return False
-    with open(os.path.join(HERE, "config.json"), "w", encoding="utf-8") as f:
-        json.dump(new, f, ensure_ascii=False, indent=2)
-    log("已同步 Chrome 扩展的设置到 config.json:", {k: new[k] for k in SYNC_KEYS})
-    return True
+    if new != cfg:
+        with open(os.path.join(HERE, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(new, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        log("已从电脑同步设置到 config.json")
 
 
-def git_save(msg):
-    """Commit & push state files (works inside GitHub Actions; harmless elsewhere)."""
-    if not os.environ.get("GITHUB_ACTIONS"):
-        return
-    files = [f for f in ("config.json", "seen.json", "status.json") if os.path.exists(os.path.join(HERE, f))]
-    run = lambda *a: subprocess.run(["git", *a], cwd=HERE, capture_output=True, text=True)
-    run("config", "user.name", "tennis-bot")
-    run("config", "user.email", "tennis-bot@users.noreply.github.com")
-    run("add", *files)
-    if run("diff", "--cached", "--quiet").returncode == 0:
-        return
-    run("commit", "-q", "-m", msg)
-    r = run("push", "-q")
-    log("已保存到仓库" if r.returncode == 0 else "保存失败: " + r.stderr.strip()[:200])
+def target_dates(cfg, today):
+    """dates to watch (today or later, sorted)"""
+    if isinstance(cfg.get("dates"), list):
+        out = set()
+        for s in cfg["dates"]:
+            try:
+                d = dt.datetime.strptime(str(s), "%Y%m%d").date()
+            except ValueError:
+                continue
+            if d >= today:
+                out.add(d)
+        return sorted(out)
+    # old style: weekdays (0=日 … 6=土) × weeksAhead
+    wd = {(w + 6) % 7 for w in cfg.get("weekdays", [0, 6])}   # → Python: 0=月 … 6=日
+    days = [today + dt.timedelta(days=i) for i in range(int(cfg.get("weeksAhead", 4)) * 7)]
+    return [d for d in days if d.weekday() in wd]
 
 
-def write_status(**kw):
-    kw["at"] = dt.datetime.now(JST).strftime("%Y-%m-%d %H:%M")
-    with open(os.path.join(HERE, "status.json"), "w", encoding="utf-8") as f:
-        json.dump(kw, f, ensure_ascii=False, indent=2)
+def week_starts(dates):
+    """the site returns 7 days per query: as few starts as possible covering all dates"""
+    out, end = [], None
+    for d in dates:
+        if end is None or d > end:
+            out.append(d)
+            end = d + dt.timedelta(days=6)
+    return out
 
 
 # ---------- site ----------
@@ -113,7 +120,6 @@ class Site:
         self.op = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
         self.ready = False
-        self.cookie = False
 
     def req(self, path, data=None, referer=None):
         body = urllib.parse.urlencode(data).encode() if data is not None else None
@@ -126,15 +132,13 @@ class Site:
             if e.code in (429, 503):
                 raise RateLimited()
             raise
-        if not text.strip() or "429 Too Many Requests" in text:   # empty body = soft block
+        if "429 Too Many Requests" in text:
             raise RateLimited()
         return text
 
     def init(self, p):
-        if not self.cookie:        # top page once (session cookie)
-            self.req("index.jsp")
-            self.cookie = True
-            gap()
+        self.req("index.jsp")
+        gap()
         today = dt.datetime.now(JST).date().isoformat()
         self.req("rsvWOpeInstSrchVacantAction.do", {
             "daystarthome": today, "daystart": today, "selectPpsClPpscd": p["pps"],
@@ -183,34 +187,35 @@ def notify(title, body):
 def main():
     force = "--force" in sys.argv
     age, pc_seen, pc_cfg = last_heartbeat()
-    synced = sync_config(pc_cfg)
+    sync_config(pc_cfg)
     if age is not None and age < HANDOFF_MIN * 60 and not force:
         log(f"电脑在线（{int(age // 60)} 分钟前有心跳），云端不检查。")
-        if synced:
-            git_save("sync settings from Chrome")
         return
     log("电脑离线" + ("（从未收到心跳）" if age is None else f"（最后心跳 {int(age // 60)} 分钟前）") + "，云端开始检查。")
 
     cfg = load_json("config.json", {})
     parks = {p["id"]: p for p in load_json("parks.json", [])}
     sel = [parks[i] for i in cfg.get("parks", []) if i in parks]
-    # config uses the same numbering as the Chrome extension: 0=日 1=月 … 6=土
-    weekdays = {(w + 6) % 7 for w in cfg.get("weekdays", [0, 6])}   # → Python: 0=月 … 6=日
     lo, hi = cfg.get("startFrom", 700), cfg.get("startTo", 2100)
-    weeks = int(cfg.get("weeksAhead", 4))
+    now = dt.datetime.now(JST)
+    today = now.date()
+    dates = target_dates(cfg, today)
+    if not dates:
+        log("选的日期都已经过去了，不检查。请在 Chrome 扩展里重新选日期。")
+        return
+    date_set = set(dates)
+    starts = week_starts(dates)
+    log("检查日期:", " ".join(f"{d.month}/{d.day}" for d in dates), f"（{len(starts)} 周 × {len(sel)} 个公园）")
 
     state = load_json("seen.json", {"seen": [], "pc_seen_at": 0})
     seen = set(state.get("seen", [])) | set(pc_seen)
 
     site = Site()
-    now = dt.datetime.now(JST)
-    today, now_hm = now.date(), now.hour * 100 + now.minute
     found, errs = {}, 0
     try:
         for p in sel:
-            site.ready = False     # switch the session to this park first (needed for later weeks)
-            for w in range(weeks):
-                start = today + dt.timedelta(days=7 * w)
+            site.ready = False   # switch the session to this park
+            for start in starts:
                 try:
                     j = site.week(p, start)
                 except RateLimited:
@@ -227,19 +232,16 @@ def main():
                             d = dt.datetime.strptime(str(c["useDay"]), "%Y%m%d").date()
                         except ValueError:
                             continue
-                        if d < today or d.weekday() not in weekdays or not (lo <= c["startTime"] <= hi):
+                        if d not in date_set or not (lo <= c["startTime"] <= hi):
                             continue
-                        if d == today and c["startTime"] <= now_hm + 15:   # already started / about to start
-                            continue
+                        if d == today and c["startTime"] <= now.hour * 100 + now.minute + 15:
+                            continue   # already started / about to start
                         key = f'{p["id"]}_{c["useDay"]}_{c["startTime"]}'
                         st, et = c["startTime"], c["endTime"]
                         found[key] = (f"{d.month}/{d.day}({WD[d.weekday()]}) "
                                       f"{st // 100}:{st % 100:02d}-{et // 100}:{et % 100:02d} {p['name']}")
     except RateLimited:
         log("网站限流（429），本轮中止。")
-        write_status(result="ratelimited", found=len(found), errors=errs + 1,
-                     message="网站暂时限流（429），下一轮再试")
-        git_save("cloud check: rate limited")
         return
 
     new = [found[k] for k in sorted(found) if k not in seen]
@@ -249,16 +251,8 @@ def main():
     if new:
         body = "\n".join(new[:15]) + (f"\n…另有 {len(new) - 15} 个" if len(new) > 15 else "")
         notify(f"🎾 网球场有空场 {len(new)} 个（云端）", body)
-    total = len(sel) * weeks
     with open(os.path.join(HERE, "seen.json"), "w", encoding="utf-8") as f:
         json.dump({"seen": sorted(found)}, f, ensure_ascii=False)
-    if total and errs >= total:
-        write_status(result="blocked", found=0, errors=errs, requests=total,
-                     message="所有查询都失败：网站可能拒绝了 GitHub（海外）服务器")
-    else:
-        write_status(result="ok", found=len(found), new=len(new), errors=errs, requests=total,
-                     message=f"正常：查了 {total} 次，空场 {len(found)} 个")
-    git_save("cloud check")
 
 
 if __name__ == "__main__":

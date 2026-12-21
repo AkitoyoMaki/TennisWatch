@@ -27,8 +27,9 @@
 5. 「Settings」→ 左边「Secrets and variables」→「Actions」→「New repository secret」，加两个：
    - Name `NTFY_TOPIC`　Secret `tennis-ebda73a83c`
    - Name `HEARTBEAT_TOPIC`　Secret `tennis-hb-be64ef48b3b7`
-6. 改 `config.json` 选公园和时间（在 GitHub 网页上点文件 → ✏️ 编辑）。
-   设施代码在 `parks.json` 里找；`weekdays` 0=日 1=月 … 6=土。建议和 Chrome 扩展里的选择一致。
+6. `config.json` 不用手动改：Chrome 扩展开着时，它的公园 / 日期 / 时间设置会跟着心跳发过来，
+   云端每次运行都会自动写进 `config.json` 并提交（扩展设置页会显示「✅ 已同步」）。
+   `dates` 是要查的具体日期（YYYYMMDD），过去的日期会自动跳过。
 
 ## 三、第一次测试（很重要）
 1. 仓库「Actions」→ 左边「tennis-watch」→ 右边「Run workflow」→ 勾上「强制检查」→ Run。
